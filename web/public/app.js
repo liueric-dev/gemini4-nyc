@@ -249,13 +249,25 @@ async function fetchKit(ruleId) {
 }
 
 let pollTimer = null;
+const SAMPLE_ADDRESS = '122 W 167th St, Bronx'; // the case file falls back to this when no address was given
 async function buildPacket() {
   const mine = run;
   const place = { at: lastBase, after: S.chat.length }; // where in the conversation the card belongs
-  if (!S.building) { S.packet = Object.assign({ error: "I need your address to pull your building's record. Type it here and I'll look it up." }, place); render(); return; }
   S.packet = Object.assign({ status: 'starting', started: Date.now() }, place); render();
+  if (!S.building) {
+    // No address was given. The agent needs a building record to read, so the case file uses a sample address
+    // and says so, instead of stopping.
+    let b = null;
+    try { b = await jfetch('/api/building?address=' + encodeURIComponent(SAMPLE_ADDRESS)); } catch (e) { b = null; }
+    if (mine !== run) return;
+    if (!b) { S.packet = Object.assign({ error: "I need your address to pull your building's record. Type it here and I'll look it up." }, place); render(); return; }
+    S.chat.push({ q: null, a: "You didn't give an address, so this case file uses a sample one: " + (b.address || SAMPLE_ADDRESS) + '.', sources: [], at: lastBase, aside: true });
+    Object.assign(S, { building: b, address: SAMPLE_ADDRESS, addrLate: true });
+    place.after = S.chat.length; // the card goes below that line
+    S.packet = Object.assign({ status: 'starting', started: Date.now() }, place); render();
+  }
   try {
-    const r = await postJSON('/api/case-file', { analysis: S.analysis, apartment: null });
+    const r = await postJSON('/api/case-file', { analysis: Object.assign({}, S.analysis, { building: S.analysis.building || S.building }), apartment: null });
     if (mine !== run) return;
     S.packet = Object.assign({ status: 'in_progress', caseId: r.case_id, started: Date.now() }, place); render();
     pollTimer = setInterval(async () => {
