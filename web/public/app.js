@@ -68,7 +68,7 @@ function guessType(text) {
 /* ---------- state ---------- */
 const FRESH = { type: null, step: 0, desc: null, typedFirst: false,
   photo: null, isVideo: false, file: null, photoId: null,
-  address: null, building: null, addrError: null, addrDown: false, addrSkipped: false, addrLate: false,
+  address: null, building: null, addrError: null, addrDown: false, addrSkipped: false, addrLate: false, addrDefault: false,
   analysis: null, answers: {}, qa: [], skipped: {}, explained: false, explainFailed: false, error: null, errorKind: null, busy: null, attachMenu: false,
   asked: false, letter: null, chat: [], notes: [], diyChoice: null, kit: null, owned: {}, packet: null,
   fixed: false, verified: false, awaitVerify: false, afterPhoto: null, insp: null, missed: false, exported: false };
@@ -82,7 +82,18 @@ function set(patch, botDelay) {
   } else { Object.assign(S, patch); render(); }
 }
 const go = (patch) => () => set(patch, 500);
-function reset() { run++; if (pollTimer) clearInterval(pollTimer); set(Object.assign({ view: 'chat', typing: false }, FRESH, { answers: {}, qa: [], skipped: {}, owned: {}, chat: [], notes: [] })); }
+// The app starts with this address already looked up, so every case has a building record behind it without
+// the tenant typing one. Typing another address replaces it.
+const DEFAULT_ADDRESS = '122 W 167th St, Bronx';
+let defaultBuilding = null;
+function applyDefaultAddress() {
+  if (defaultBuilding && !S.building) Object.assign(S, { building: defaultBuilding, address: DEFAULT_ADDRESS, addrDefault: true });
+}
+function reset() {
+  run++; if (pollTimer) clearInterval(pollTimer);
+  Object.assign(S, { view: 'chat', typing: false }, FRESH, { answers: {}, qa: [], skipped: {}, owned: {}, chat: [], notes: [] });
+  applyDefaultAddress(); render();
+}
 
 /* ---------- backend ---------- */
 async function jfetch(url, opts) {
@@ -111,7 +122,7 @@ async function lookupAddress(text, late) {
   Object.assign(S, { typing: false, busy: null });
   if (late) {
     S.chat.push({ q: text, a: b ? buildingLine(b) : down ? RECORDS_DOWN : NO_ADDRESS, sources: [], at: lastBase, aside: true });
-    if (b) Object.assign(S, { building: b, address: text, addrLate: true });
+    if (b) Object.assign(S, { building: b, address: text, addrLate: true, addrDefault: false, addrSkipped: S.addrSkipped || 'auto' });
     render();
     if (b && S.analysis && (S.photoId || S.file)) analyse();
     return;
@@ -249,23 +260,11 @@ async function fetchKit(ruleId) {
 }
 
 let pollTimer = null;
-const SAMPLE_ADDRESS = '122 W 167th St, Bronx'; // the case file falls back to this when no address was given
 async function buildPacket() {
   const mine = run;
   const place = { at: lastBase, after: S.chat.length }; // where in the conversation the card belongs
+  if (!S.building) { S.packet = Object.assign({ error: "I need your address to pull your building's record. Type it here and I'll look it up." }, place); render(); return; }
   S.packet = Object.assign({ status: 'starting', started: Date.now() }, place); render();
-  if (!S.building) {
-    // No address was given. The agent needs a building record to read, so the case file uses a sample address
-    // and says so, instead of stopping.
-    let b = null;
-    try { b = await jfetch('/api/building?address=' + encodeURIComponent(SAMPLE_ADDRESS)); } catch (e) { b = null; }
-    if (mine !== run) return;
-    if (!b) { S.packet = Object.assign({ error: "I need your address to pull your building's record. Type it here and I'll look it up." }, place); render(); return; }
-    S.chat.push({ q: null, a: "You didn't give an address, so this case file uses a sample one: " + (b.address || SAMPLE_ADDRESS) + '.', sources: [], at: lastBase, aside: true });
-    Object.assign(S, { building: b, address: SAMPLE_ADDRESS, addrLate: true });
-    place.after = S.chat.length; // the card goes below that line
-    S.packet = Object.assign({ status: 'starting', started: Date.now() }, place); render();
-  }
   try {
     const r = await postJSON('/api/case-file', { analysis: Object.assign({}, S.analysis, { building: S.analysis.building || S.building }), apartment: null });
     if (mine !== run) return;
@@ -362,11 +361,14 @@ function conversation() {
   m.push({ t: 'system', text: T.title });
 
   /* address */
-  bot("Case started. First, what's your address? I'll check your building's public record. You can skip this.");
-  if (S.addrError) { user(S.addrError); bot(S.addrDown ? RECORDS_DOWN + ' Or skip this.' : NO_ADDRESS); }
-  if (S.building && !S.addrLate) { user(S.address); bot(buildingLine(S.building)); }
-  else if (S.addrSkipped === 'tapped') user('Skip');
-  else if (!S.addrSkipped) { chips = [{ label: 'Skip', go: go({ addrSkipped: 'tapped' }) }]; return done(); }
+  if (S.building && S.addrDefault) bot("Case started. I'm using a sample address until you type your own.\n\n" + buildingLine(S.building));
+  else {
+    bot("Case started. First, what's your address? I'll check your building's public record. You can skip this.");
+    if (S.addrError) { user(S.addrError); bot(S.addrDown ? RECORDS_DOWN + ' Or skip this.' : NO_ADDRESS); }
+    if (S.building && !S.addrLate) { user(S.address); bot(buildingLine(S.building)); }
+    else if (S.addrSkipped === 'tapped') user('Skip');
+    else if (!S.addrSkipped) { chips = [{ label: 'Skip', go: go({ addrSkipped: 'tapped' }) }]; return done(); }
+  }
 
   /* evidence */
   bot(T.ask);
@@ -962,7 +964,7 @@ document.addEventListener('submit', (e) => {
     if (reply) { answer(pend.q.fact, reply[0], v, pend.q.question); return; }
   }
   // 4. An address typed later, when it was skipped at the start or a photo came first.
-  if (!S.building && houseNumberFirst && !isQuestion && STREET.test(v)) { lookupAddress(v, true); return; }
+  if ((!S.building || S.addrDefault) && houseNumberFirst && !isQuestion && STREET.test(v)) { lookupAddress(v, true); return; }
   // 5. Everything else is a question.
   if (!S.analysis) S.notes.push(v); // said before the photo: sent along with it, and read for facts
   ask(v);
@@ -982,3 +984,6 @@ document.getElementById('file').addEventListener('change', (e) => {
 });
 
 render();
+jfetch('/api/building?address=' + encodeURIComponent(DEFAULT_ADDRESS))
+  .then((b) => { defaultBuilding = b; applyDefaultAddress(); render(); })
+  .catch(() => { /* no default address: the app asks for one, as before */ });
