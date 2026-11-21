@@ -55,6 +55,47 @@ function reset() {
   applyDefaultAddress(); render();
 }
 
+/* ---------- other cases ---------- */
+// The cases that are not on screen, newest first. They live in the page's memory only: starting a new chat
+// keeps them, reloading the page clears them.
+let cases = [], nextCaseId = 1;
+
+function cardOf(kase) { // what "Your cases" shows for a case
+  const g = kase.stage;
+  const [stage, color] = g.resolved ? ['Fixed', 'green'] : g.court ? ['Housing Court', 'red'] : g.violation ? ['HPD violation', 'orange']
+    : g.noViolation ? ['No violation issued', 'orange'] : g.filed ? ['Inspection pending', 'blue'] : g.filing ? ['File with 311', 'yellow']
+    : kase.sent ? ['Waiting on landlord', 'yellow'] : kase.diy ? ['Yours to fix', 'grey'] : kase.res ? ['Possible violation', 'yellow'] : ['New', 'grey'];
+  return { title: kase.title, sub: kase.res ? kase.res.cls + ' · started Nov 21' : 'Started Nov 21', stage, color, closed: !!g.resolved };
+}
+
+// Put the case on screen on the list. Only a case with a photo or video is kept. Anything still loading is
+// not saved as a spinner; openCase() starts it again.
+function stashCase() {
+  if (!S.type || !S.photo) return;
+  const snap = Object.assign({}, S, { typing: false, busy: null, attachMenu: false, chat: S.chat.filter((c) => c.a) });
+  if (snap.packet && !snap.packet.caseId && !snap.packet.markdown) snap.packet = null;
+  if (snap.diyChoice === 'yes' && !snap.kit) snap.diyChoice = null;
+  cases.unshift({ id: nextCaseId++, card: cardOf(conversation().kase), snap });
+}
+
+function newCase() { stashCase(); reset(); }
+
+function openCase(id) {
+  const i = cases.findIndex((c) => c.id === id);
+  if (i < 0) return;
+  const snap = cases.splice(i, 1)[0].snap;
+  stashCase(); // the case on screen takes its place on the list
+  run++; if (pollTimer) clearInterval(pollTimer);
+  Object.keys(S).forEach((k) => { delete S[k]; });
+  Object.assign(S, snap, { view: 'case' });
+  render();
+  // pick up whatever was still loading when this case was left
+  if (!S.analysis && !S.error && (S.photoId || S.file)) analyse();
+  else if (S.analysis && !S.explained) explain(S.analysis);
+  if (S.analysis && S.step >= 5 && !S.letter) fetchLetter();
+  if (S.packet && S.packet.caseId && !S.packet.markdown) pollPacket(S.packet.caseId);
+}
+
 /* ---------- backend ---------- */
 async function jfetch(url, opts) {
   const r = await fetch(url, opts);
@@ -220,6 +261,19 @@ async function fetchKit(ruleId) {
 }
 
 let pollTimer = null;
+function pollPacket(caseId) {
+  const mine = run, place = { at: S.packet.at, after: S.packet.after };
+  if (pollTimer) clearInterval(pollTimer);
+  const timer = pollTimer = setInterval(async () => {
+    try {
+      const s = await jfetch('/api/case-file/' + caseId);
+      if (mine !== run) { clearInterval(timer); return; }
+      if (s.markdown) { clearInterval(timer); S.packet = Object.assign({ status: 'done', markdown: s.markdown, seconds: s.seconds }, place); render(); }
+      else if (!/progress|queued|running/i.test(s.status)) { clearInterval(timer); S.packet = Object.assign({ error: 'The agent stopped (' + s.status + '). Try again.' }, place); render(); }
+      else { const el = document.getElementById('packet-sub'); if (el) el.textContent = packetSub(S.packet); } // only the seconds change: no full render, which would reset the page under the tenant
+    } catch (e) { /* a dropped poll is fine; the next one retries */ }
+  }, 5000);
+}
 async function buildPacket() {
   const mine = run;
   const place = { at: lastBase, after: S.chat.length }; // where in the conversation the card belongs
@@ -229,15 +283,7 @@ async function buildPacket() {
     const r = await postJSON('/api/case-file', { analysis: Object.assign({}, S.analysis, { building: S.analysis.building || S.building }), apartment: null });
     if (mine !== run) return;
     S.packet = Object.assign({ status: 'in_progress', caseId: r.case_id, started: Date.now() }, place); render();
-    pollTimer = setInterval(async () => {
-      try {
-        const s = await jfetch('/api/case-file/' + r.case_id);
-        if (mine !== run) { clearInterval(pollTimer); return; }
-        if (s.markdown) { clearInterval(pollTimer); S.packet = Object.assign({ status: 'done', markdown: s.markdown, seconds: s.seconds }, place); render(); }
-        else if (!/progress|queued|running/i.test(s.status)) { clearInterval(pollTimer); S.packet = Object.assign({ error: 'The agent stopped (' + s.status + '). Try again.' }, place); render(); }
-        else { const el = document.getElementById('packet-sub'); if (el) el.textContent = packetSub(S.packet); } // only the seconds change: no full render, which would reset the page under the tenant
-      } catch (e) { /* a dropped poll is fine; the next one retries */ }
-    }, 5000);
+    pollPacket(r.case_id);
   } catch (e) { if (mine === run) { S.packet = Object.assign({ error: "I couldn't start the case file just now. Try again." }, place); render(); } }
 }
 
@@ -628,7 +674,7 @@ function chatView(conv) {
   const placeholder = conv.empty ? "Tell us what's wrong at home" : needAddr ? 'Your address, like 122 W 167th St, Bronx' : pend && pend.q.type === 'number' ? 'Type a number' : S.analysis ? (S.building ? 'Ask a question about your case' : 'Ask a question, or type your address') : 'Add a photo, or ask a question';
   return `
     <div class="nav">
-      <button class="navbtn" aria-label="Your cases" data-act="cases">${ICON.doc}${kase ? '<span class="count" aria-hidden="true">1</span>' : ''}</button>
+      <button class="navbtn" aria-label="Your cases" data-act="cases">${ICON.doc}${kase || cases.length ? `<span class="count" aria-hidden="true">${(kase ? 1 : 0) + cases.length}</span>` : ''}</button>
       <span class="navtitle"></span>
       ${kase ? `<button class="navbtn" aria-label="Start a new case" data-act="new">${ICON.compose}</button>` : '<span></span>'}
     </div>
@@ -729,13 +775,11 @@ function caseView(kase) {
 }
 
 function sheetView(kase) {
-  const card = (title, sub, stage, color, act) => `<${act ? `button data-act="${act}"` : 'div'} class="casecard"><b style="font-size:16px">${esc(title)}</b><span class="sub" style="font-size:13px">${esc(sub)}</span><span class="stage ${color}">${esc(stage)}</span></${act ? 'button' : 'div'}>`;
-  const g = kase && kase.stage;
-  const [stage, color] = !kase ? [] : g.resolved ? ['Fixed', 'green'] : g.court ? ['Housing Court', 'red'] : g.violation ? ['HPD violation', 'orange']
-    : g.noViolation ? ['No violation issued', 'orange'] : g.filed ? ['Inspection pending', 'blue'] : g.filing ? ['File with 311', 'yellow']
-    : kase.sent ? ['Waiting on landlord', 'yellow'] : kase.diy ? ['Yours to fix', 'grey'] : kase.res ? ['Possible violation', 'yellow'] : ['New', 'grey'];
-  const sub = kase ? (kase.res ? kase.res.cls + ' · started Nov 21' : 'Started Nov 21') : '';
-  const currentCard = kase ? card(kase.title, sub, stage, color, 'open-case') : '';
+  const card = (c, attr) => `<button ${attr} class="casecard"><b style="font-size:16px">${esc(c.title)}</b><span class="sub" style="font-size:13px">${esc(c.sub)}</span><span class="stage ${c.color}">${esc(c.stage)}</span></button>`;
+  // the case on screen first, then the others, newest first
+  const all = (kase ? [[cardOf(kase), 'data-act="open-case"']] : []).concat(cases.map((c) => [c.card, `data-case="${c.id}"`]));
+  const group = (name, list) => (list.length ? `<span class="eyebrow" style="padding-top:6px">${name}</span>${list.map((x) => card(x[0], x[1])).join('')}` : '');
+  const listed = group('Open', all.filter((x) => !x[0].closed)) + group('Closed', all.filter((x) => x[0].closed));
   const home = homeLine();
   return `
     <div class="nav">
@@ -746,8 +790,7 @@ function sheetView(kase) {
     <div class="cases-page">
       <div class="sheet-body">
         <div class="home"><span class="sugic">${ICON.house}</span><span class="sugtxt" style="flex:1"><b>${esc(home[0])}</b><span>${esc(home[1])}</span></span></div>
-        <span class="eyebrow" style="padding-top:6px">${kase && g.resolved ? 'Closed' : 'Open'}</span>
-        ${currentCard || '<span class="sub" style="font-size:14px">No cases yet.</span>'}
+        ${listed || '<span class="eyebrow" style="padding-top:6px">Open</span><span class="sub" style="font-size:14px">No cases yet.</span>'}
         <a class="casecard" href="/proof.html" style="text-decoration:none;margin-top:8px"><b style="font-size:15px">How we tested Tenard</b><span class="sub" style="font-size:13px">175 photos and 22 videos, against a single model call</span></a>
       </div>
       <div class="sheet-foot"><button class="primary-btn" data-act="new">${ICON.plus(20)} New case</button></div>
@@ -859,6 +902,8 @@ function copyText(text, el) {
 document.addEventListener('click', (e) => {
   const sug = e.target.closest('[data-type]');
   if (sug) { startCase(sug.dataset.type); return; }
+  const other = e.target.closest('[data-case]');
+  if (other) { openCase(+other.dataset.case); return; }
   const sample = e.target.closest('[data-sample]');
   if (sample) {
     const id = sample.dataset.sample;
@@ -888,7 +933,7 @@ document.addEventListener('click', (e) => {
   else if (act === 'chat') set({ view: 'chat' });
   else if (act === 'rule') set({ view: 'rule' });
   else if (act === 'packet') set({ view: 'packet' });
-  else if (act === 'new') reset();
+  else if (act === 'new') newCase();
   else if (act === 'attach') {
     // a photo of the finished repair goes straight to the camera; otherwise offer a sample as well
     if (S.fixed && !S.verified) { S.awaitVerify = true; document.getElementById('file').click(); } else showAttachMenu(!S.attachMenu);
